@@ -35,7 +35,7 @@ benchmark_group.add_argument(
 
 runtime_group = parser.add_argument_group("runtime")
 runtime_group.add_argument("--device", type=torch.device, default="mps")
-
+runtime_group.add_argument("--compile", action="store_true")
 
 def synchronize(device: torch.device):
     if device.type == "cuda":
@@ -58,6 +58,9 @@ if __name__ == "__main__":
         num_heads=args.num_heads,
         d_ff=args.d_ff,
     ).to(args.device)
+    if args.compile:
+        running_model = torch.compile(running_model)
+    
     myOpt = AdamW(running_model.parameters())
     
     random_batch = torch.randint(0, args.vocab_size, (args.batch_size, args.context_length), device=args.device)
@@ -96,6 +99,7 @@ if __name__ == "__main__":
     # One last logging
     print(f"Mode: {args.mode}")
     print(f"Device: {args.device}")
+    print(f"Compiled: {args.compile}")
     print(f"Warmup steps: {args.warmup_steps}")
     print(f"Measurement steps: {args.num_steps}")
 
@@ -108,4 +112,6 @@ if __name__ == "__main__":
     print(f"Mean: {mean_time * 1000:.2f} ms")
     print(f"Std: {std_time * 1000:.2f} ms")
     print(f"Throughput: {args.batch_size * args.context_length / mean_time:.2f} tokens/s")
+    
+    
 
