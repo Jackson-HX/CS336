@@ -1,10 +1,13 @@
 """Section 5.3 training script. Currently previews the configuration only."""
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
 import torch
+import time
+import csv
 
 from cs336_basics.adamw import AdamW
 from cs336_basics.checkpointing import load_checkpoint, save_checkpoint
@@ -83,50 +86,72 @@ def main() -> None:
     if args.resume is not None:
         # Checkpoints store the number of completed steps.
         start_iter = load_checkpoint(args.resume, myLM, myOpt)
-
-    # General Loop
-    for i in range(start_iter, args.max_iters):
     
-      # Training Loop
-      for param_group in myOpt.param_groups:
-        # update lr
-        param_group["lr"] = get_lr_cosine_schedule(
-            i,
-            args.max_lr,
-            args.min_lr,
-            args.warmup_iters,
-            args.max_iters,
-        )
-      x,y = get_batch(train_dataset, args.batch_size, args.context_length, args.device)
-      myOpt.zero_grad()
-      logits = myLM(x)
-      loss = cross_entropy(logits, y)
-      loss.backward()
-      gradient_clipping(myLM.parameters(), args.max_grad_norm)
-      myOpt.step()
-      
-      # logging
-      if (i+1) % args.log_interval == 0:
-        print("Current iteration: ", i+1)
-        print("Training loss: ", loss.item())
-        print("Learning Rate: ", myOpt.param_groups[0]["lr"]) 
+    # save training results
+    config_path = Path(args.checkpoint_dir) / "config.json"
+    if args.resume is None or not config_path.exists():
+        with config_path.open("w", encoding="utf-8") as config_file:
+            json.dump(vars(args), config_file, indent=4)
+
+    metrics_path = Path(args.checkpoint_dir) / "metrics.csv"
+    mode = "a" if args.resume is not None else "w"
+    with open(metrics_path, mode, newline="", encoding="utf-8") as f:
+      writer = csv.writer(f)
+      if f.tell() == 0:
+        writer.writerow(["step", "elapsed_time", "train_loss", "val_loss", "lr"])
+
+      # General Loop
+      start_time = time.perf_counter()
+      print("Training start time: ", start_time)
+      for i in range(start_iter, args.max_iters):
+    
+        # Training Loop
+        for param_group in myOpt.param_groups:
+          # update lr
+          param_group["lr"] = get_lr_cosine_schedule(
+              i,
+              args.max_lr,
+              args.min_lr,
+              args.warmup_iters,
+              args.max_iters,
+          )
+        x,y = get_batch(train_dataset, args.batch_size, args.context_length, args.device)
+        myOpt.zero_grad()
+        logits = myLM(x)
+        loss = cross_entropy(logits, y)
+        loss.backward()
+        gradient_clipping(myLM.parameters(), args.max_grad_norm)
+        myOpt.step()
         
-      # Validation Loop
-      if (i+1) % args.eval_interval == 0:
-        myLM.eval()
-        val_loss = 0.0
-        with torch.no_grad():
-          for j in range(args.eval_iters):
-            val_x, val_y = get_batch(val_dataset, args.batch_size, args.context_length, args.device)
-            val_logits = myLM(val_x)
-            val_loss += cross_entropy(val_logits, val_y).item()
-        print("Average Validation loss: ", val_loss / args.eval_iters)
-        myLM.train()
+        val_loss = None
         
-      # checkpoint saving
-      if (i+1) % args.checkpoint_interval == 0:
-        out_path = Path(args.checkpoint_dir) / f"checkpoint_{i+1}.pt"
-        save_checkpoint(myLM, myOpt, i+1, out_path)
+        # Validation Loop
+        if (i+1) % args.eval_interval == 0:
+          myLM.eval()
+          val_loss = 0.0
+          with torch.no_grad():
+            for j in range(args.eval_iters):
+              val_x, val_y = get_batch(val_dataset, args.batch_size, args.context_length, args.device)
+              val_logits = myLM(val_x)
+              val_loss += cross_entropy(val_logits, val_y).item()
+          val_loss /= args.eval_iters
+          print("Average Validation loss: ", val_loss)
+          myLM.train()
+          
+        # logging
+        if (i+1) % args.log_interval == 0:
+          print("Current iteration: ", i+1)
+          print("Training loss: ", loss.item())
+          print("Learning Rate: ", myOpt.param_groups[0]["lr"]) 
+          elapsed_time =  time.perf_counter() - start_time
+          log_list = [i+1, elapsed_time, loss.item(), val_loss, myOpt.param_groups[0]["lr"]]
+          writer.writerow(log_list)
+          print("Time used: ", elapsed_time)
+        
+        # checkpoint saving
+        if (i+1) % args.checkpoint_interval == 0:
+          out_path = Path(args.checkpoint_dir) / f"checkpoint_{i+1}.pt"
+          save_checkpoint(myLM, myOpt, i+1, out_path)
 
 if __name__ == "__main__":
     main()
