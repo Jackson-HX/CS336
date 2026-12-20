@@ -17,20 +17,6 @@ class RMSNorm(torch.nn.Module):
         #torch.nn.init.trunc_normal_(self.weight, 0, sigma, -3 * sigma, 3 * sigma)'''
         
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-      # (batch_size, sequence_length, d_model) -> Output of the same shape
-      in_dtype = x.dtype
-      x = x.to(torch.float32)
-      # Your code here performing RMSNorm
-      result = []
-      for sequence in x:
-        cur_seq = []
-        for id in sequence:
-          sq_sum = 0
-          for feature in id:
-            sq_sum += feature * feature
-          sq_sum = (sq_sum / len(id) + self.eps) ** (1/2)
-          cur_seq.append(id * self.weight / sq_sum)
-        result.append(torch.stack(cur_seq))
-      result = torch.stack(result)
-      # Return the result in the original dtype
-      return result.to(in_dtype)
+        x_float = x.float()
+        inv_rms = torch.rsqrt(x_float.square().mean(dim=-1, keepdim=True) + self.eps)
+        return (x_float * inv_rms * self.weight).to(x.dtype)
