@@ -1,0 +1,5 @@
+torch==2.11.0
+numpy==1.26.4
+einx==0.3.0
+einops==0.8.1
+jaxtyping==0.3.2
