@@ -37,6 +37,10 @@ runtime_group = parser.add_argument_group("runtime")
 runtime_group.add_argument("--device", type=torch.device, default="mps")
 runtime_group.add_argument("--compile", action="store_true")
 
+runtime_group.add_argument("--triton", action="store_true", help="Use causal Triton FlashAttention")
+runtime_group.add_argument("--checkpoint", action="store_true", help="Recompute Transformer blocks during backward")
+
+
 def synchronize(device: torch.device):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -58,6 +62,18 @@ if __name__ == "__main__":
         num_heads=args.num_heads,
         d_ff=args.d_ff,
     ).to(args.device)
+    if args.triton:
+        if args.device.type != "cuda":
+            parser.error("--triton requires --device cuda")
+        from cs336_systems.flash_attention import causal_attention
+
+        for layer in running_model.layers:
+            layer.attn.causal_attention_fn = causal_attention
+    if args.checkpoint:
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+        for index, layer in enumerate(running_model.layers):
+            running_model.layers[index] = checkpoint_wrapper(layer)
     if args.compile:
         running_model = torch.compile(running_model)
     
@@ -97,6 +113,9 @@ if __name__ == "__main__":
         
         
     # One last logging
+    print(f"Triton: {args.triton}, checkpoint: {args.checkpoint}, context: {args.context_length}")
+    if args.device.type == "cuda":
+        print(f"Peak allocated: {torch.cuda.max_memory_allocated(args.device) / 2**20:.1f} MiB")
     print(f"Mode: {args.mode}")
     print(f"Device: {args.device}")
     print(f"Compiled: {args.compile}")
@@ -107,7 +126,7 @@ if __name__ == "__main__":
         print(f"Step {i:02d}: {elapsed * 1000:.2f} ms")
 
     mean_time = statistics.mean(times)
-    std_time = statistics.stdev(times)
+    std_time = statistics.stdev(times) if len(times) > 1 else 0.0
 
     print(f"Mean: {mean_time * 1000:.2f} ms")
     print(f"Std: {std_time * 1000:.2f} ms")

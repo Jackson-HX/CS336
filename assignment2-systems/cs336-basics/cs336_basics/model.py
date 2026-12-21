@@ -475,6 +475,7 @@ class CausalMultiHeadSelfAttention(nn.Module):
 
         self.output_proj = Linear(self.num_heads * self.d_v, self.d_model)
 
+        self.causal_attention_fn = None
         self.positional_encoder: RotaryEmbedding | None = positional_encoder  # RoPE
 
     def forward(
@@ -509,15 +510,18 @@ class CausalMultiHeadSelfAttention(nn.Module):
             Q = self.positional_encoder(Q, token_positions)
             K = self.positional_encoder(K, token_positions)
 
-        # Construct causal mask
-        iota = torch.arange(sequence_length, device=x.device)
-        qi = rearrange(iota, "query -> query 1")
-        kj = rearrange(iota, "key   -> 1   key")
-        causal_mask = qi >= kj  # (query, key)
-        causal_mask = causal_mask.__getitem__((None,) * len(batch_dims) + (...,))  # Add appropriate leading dimensions
+        if self.causal_attention_fn is not None:
+            attn_output = self.causal_attention_fn(Q, K, V)
+        else:
+            # Construct causal mask
+            iota = torch.arange(sequence_length, device=x.device)
+            qi = rearrange(iota, "query -> query 1")
+            kj = rearrange(iota, "key   -> 1   key")
+            causal_mask = qi >= kj  # (query, key)
+            causal_mask = causal_mask.__getitem__((None,) * len(batch_dims) + (...,))  # Add appropriate leading dimensions
 
-        # Shape: (..., num_heads, sequence_length, d_k)
-        attn_output = scaled_dot_product_attention(K=K, Q=Q, V=V, mask=causal_mask)
+            # Shape: (..., num_heads, sequence_length, d_k)
+            attn_output = scaled_dot_product_attention(K=K, Q=Q, V=V, mask=causal_mask)
 
         # Concatenate the attention output from all heads.
         # (..., sequence_length, num_heads * d_v).

@@ -100,7 +100,7 @@ def flash_forward(
 
 
 class FlashAttentionTriton(torch.autograd.Function):
-    """Forward only. Save the row log-sum-exp for the later backward pass."""
+    """Tiled attention with recomputation in backward."""
 
     @staticmethod
     def forward(ctx, q, k, v, is_causal=False):
@@ -140,3 +140,124 @@ class FlashAttentionTriton(torch.autograd.Function):
         ctx.save_for_backward(q, k, v, o, lse)
         ctx.is_causal = is_causal
         return o
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        q, k, v, out, lse = ctx.saved_tensors
+        batch, nq, d = q.shape
+        nk = k.size(1)
+        # The backward kernel uses packed addressing, including for expanded dO.
+        q, k, v, grad_out = (x.contiguous() for x in (q, k, v, grad_out))
+        dq, dk, dv = (torch.empty_like(x) for x in (q, k, v))
+        delta = (out.float() * grad_out.float()).sum(-1).contiguous()
+        block = 32
+        with torch.cuda.device(q.device):
+            for compute_q, length in ((True, nq), (False, nk)):
+                _flash_backward[(triton.cdiv(length, block), batch)](
+                    q,
+                    k,
+                    v,
+                    grad_out,
+                    lse,
+                    delta,
+                    dq,
+                    dk,
+                    dv,
+                    nq,
+                    nk,
+                    d**-0.5,
+                    d,
+                    block,
+                    ctx.is_causal,
+                    compute_q,
+                )
+        return (dq, dk, dv, None)[: len(ctx.needs_input_grad)]
+
+
+@triton.jit
+def _flash_backward(
+    Q,
+    K,
+    V,
+    DO,
+    L,
+    Delta,
+    DQ,
+    DK,
+    DV,
+    NQ,
+    NK,
+    scale,
+    D: tl.constexpr,
+    B: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    COMPUTE_Q: tl.constexpr,
+):
+    # Each program owns one output tile. Two traversals avoid atomic additions.
+    batch = tl.program_id(1)
+    start = tl.program_id(0) * B
+    fixed = start + tl.arange(0, B)
+    features = tl.arange(0, D)
+    acc = tl.zeros((B, D), tl.float32)
+    if COMPUTE_Q:
+        rows = fixed
+        qi = batch * NQ + rows
+        qoff = qi[:, None] * D + features[None, :]
+        q = tl.load(Q + qoff, rows[:, None] < NQ, 0.0)
+        grad = tl.load(DO + qoff, rows[:, None] < NQ, 0.0)
+        lse = tl.load(L + qi, rows < NQ, 0.0)
+        delta = tl.load(Delta + qi, rows < NQ, 0.0)
+        lo = 0
+        hi = NK
+        if CAUSAL:
+            hi = tl.minimum(NK, start + B)
+    else:
+        cols = fixed
+        koff = (batch * NK + cols[:, None]) * D + features[None, :]
+        k = tl.load(K + koff, cols[:, None] < NK, 0.0)
+        v = tl.load(V + koff, cols[:, None] < NK, 0.0)
+        dv = tl.zeros((B, D), tl.float32)
+        lo = 0
+        if CAUSAL:
+            lo = start
+        hi = NQ
+
+    for offset in range(lo, hi, B):
+        moving = offset + tl.arange(0, B)
+        if COMPUTE_Q:
+            cols = moving
+            koff = (batch * NK + cols[:, None]) * D + features[None, :]
+            k = tl.load(K + koff, cols[:, None] < NK, 0.0)
+            v = tl.load(V + koff, cols[:, None] < NK, 0.0)
+        else:
+            rows = moving
+            qi = batch * NQ + rows
+            qoff = qi[:, None] * D + features[None, :]
+            q = tl.load(Q + qoff, rows[:, None] < NQ, 0.0)
+            grad = tl.load(DO + qoff, rows[:, None] < NQ, 0.0)
+            lse = tl.load(L + qi, rows < NQ, 0.0)
+            delta = tl.load(Delta + qi, rows < NQ, 0.0)
+
+        scores = tl.dot(q, tl.trans(k), input_precision="ieee") * scale
+        valid = (rows[:, None] < NQ) & (cols[None, :] < NK)
+        if CAUSAL:
+            valid = valid & (rows[:, None] >= cols[None, :])
+        p = tl.exp(tl.where(valid, scores - lse[:, None], -float("inf")))
+        dp = tl.dot(grad, tl.trans(v), input_precision="ieee")
+        ds = (p * (dp - delta[:, None]) * scale).to(q.dtype)
+        if COMPUTE_Q:
+            acc += tl.dot(ds, k, input_precision="ieee")
+        else:
+            acc += tl.dot(tl.trans(ds), q, input_precision="ieee")
+            dv += tl.dot(tl.trans(p.to(grad.dtype)), grad, input_precision="ieee")
+
+    if COMPUTE_Q:
+        tl.store(DQ + qoff, acc, fixed[:, None] < NQ)
+    else:
+        tl.store(DK + koff, acc, fixed[:, None] < NK)
+        tl.store(DV + koff, dv, fixed[:, None] < NK)
+
+
+def causal_attention(q, k, v):
+    """Fold heads into the batch axis after RoPE."""
+    return FlashAttentionTriton.apply(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), True).reshape_as(q)

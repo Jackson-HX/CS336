@@ -7,7 +7,6 @@ from .adapters import get_flashattention_autograd_function_triton
 from .test_attention import _attention_and_lse
 
 
-@torch.no_grad()
 def _reference_chunk(q, k, v, causal, start, stop):
     scores = (q[:, start:stop] @ k.transpose(-2, -1)) * (q.size(-1) ** -0.5)
     if causal:
@@ -40,7 +39,7 @@ def test_flash_forward_long(length, causal):
     (lse,) = [t for t in out.grad_fn.saved_tensors if t.shape == (1, length)]
     for start in range(0, length, 256):
         stop = min(start + 256, length)
-        expected = _reference_chunk(q, k, v, causal, start, stop)
+        expected = _reference_chunk(q.detach(), k, v, causal, start, stop)
         for name, actual, ref in zip(("output", "lse"), (out.detach(), lse), expected, strict=True):
             torch.testing.assert_close(
                 actual[:, start:stop],

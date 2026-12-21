@@ -2,6 +2,7 @@
 
 # 1. Imports
 # TODO: Choose the attention implementation and timing utilities.
+import argparse
 import time
 import torch
 import statistics
@@ -74,11 +75,22 @@ def benchmark_one_config(d, seq_len, attention_fn):
 
 # 7. Configuration sweep and reporting
 if __name__ == "__main__":
-    compiled_attention = torch.compile(scaled_dot_product_attention)
-    implementations = (
-        ("eager", scaled_dot_product_attention),
-        ("compiled", compiled_attention),
-    )
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--triton", action="store_true", help="Run only the Triton implementation")
+    parser.add_argument("--lengths", type=int, nargs="+", default=seq_lens)
+    parser.add_argument("--iters", type=int, default=forward_iters)
+    args = parser.parse_args()
+    forward_iters = backward_iters = args.iters
+    seq_lens = args.lengths
+    if args.triton:
+        from cs336_systems.flash_attention import FlashAttentionTriton
+
+        implementations = (("triton", FlashAttentionTriton.apply),)
+    else:
+        implementations = (
+            ("eager", scaled_dot_product_attention),
+            ("compiled", torch.compile(scaled_dot_product_attention)),
+        )
     for d in d_model:
         for seq_len in seq_lens:
             for label, attention_fn in implementations:
