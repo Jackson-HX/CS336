@@ -38,15 +38,38 @@ These values come from the terminal logs before CSV logging was added. Throughpu
 
 **Baseline decision.** Batch size 32 reached 98.4% of the throughput of batch size 64. Use 32 for the first learning-rate sweep. The runs held update count fixed, so P04 saw eight times as many tokens as P01. Compare batch sizes at equal token budgets before drawing conclusions about model quality.
 
-## Section 7.2 — Planned learning-rate sweep
+## Section 7.2 — Learning-rate sweep
 
 These peak rates are provisional. Record the actual token budget, minimum learning rate, warmup and seed for each run. Keep failed and divergent runs in the table.
 
 | ID | Peak LR | Training tokens | Best validation loss @ step | Wall time (s) | Status |
 |---|---:|---:|---|---:|---|
-| E01 | 3e-4 | — | — | — | Planned |
+| E01_mps | 3e-4 | 4,096,000 | 2.9626 @ 500 | 480.269 | Completed |
 | E02 | 1e-3 | — | — | — | Planned |
 | E03 | 3e-3 | — | — | — | Planned |
+
+### E01_mps — TinyStories on Apple M5
+
+This run provides the MPS baseline for the CUDA comparison. It used 500 updates of 32 × 256 tokens, 50 warmup steps and cosine decay from 3e-4 to 3e-5. Training metrics were logged every 10 steps. Each validation point averaged 10 batches. No seed was recorded.
+
+| Step | Validation loss (nats/token) |
+|---:|---:|
+| 50 | 5.2991 |
+| 100 | 3.9163 |
+| 150 | 3.5659 |
+| 200 | 3.3034 |
+| 250 | 3.2069 |
+| 300 | 3.0860 |
+| 350 | 3.0095 |
+| 400 | 2.9825 |
+| 450 | 2.9699 |
+| 500 | 2.9626 |
+
+Final training loss was 2.8802 nats/token. Validation loss decreased at all ten evaluations, with the best result at step 500.
+
+Throughput was **8,529 training tokens/s** using the 480.269 seconds logged through step 500, including validation. The terminal output omitted total command time. Use the same training-loop timer for CUDA to exclude startup and final checkpoint saving on both devices.
+
+Local files in `checkpoints/E01_mps/` include `config.json`, `metrics.csv` and `checkpoint_500.pt`.
 
 ## Run template
 

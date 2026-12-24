@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .flash_pytorch import flash_backward
+
 
 # FlashAttention-2 forward kernel in Triton (CUDA).
 # Check output and per-query log-sum-exp for causal and noncausal inputs.
@@ -34,69 +36,116 @@ def flash_forward(
     Bk: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
 ):
-    tile = tl.program_id(0)
-    batch = tl.program_id(1)
-    start = tile * Bq
-    q_ptr = tl.make_block_ptr(
-        Q + batch * stride_qb,
-        (N_Q, D),
-        (stride_qq, stride_qd),
-        (start, 0),
-        (Bq, D),
-        (1, 0),
-    )
-    k_ptr = tl.make_block_ptr(
-        K + batch * stride_kb,
-        (N_K, D),
-        (stride_kk, stride_kd),
-        (0, 0),
-        (Bk, D),
-        (1, 0),
-    )
-    v_ptr = tl.make_block_ptr(
-        V + batch * stride_vb,
-        (N_K, D),
-        (stride_vk, stride_vd),
-        (0, 0),
-        (Bk, D),
-        (1, 0),
-    )
-    q = tl.load(q_ptr, boundary_check=(0,), padding_option="zero")
-    rows = start + tl.arange(0, Bq)
-    m = tl.full((Bq,), -float("inf"), tl.float32)
-    denom = tl.zeros((Bq,), tl.float32)
-    acc = tl.zeros((Bq, D), tl.float32)
+    # One program owns one query tile for one batch element.
+    # Step 1 — Map the two grid axes to query tile i and batch b.
+    # Grid = (ceil(N_Q / Bq), batch_size). Local row a maps to r = i·Bq + a.
+    i = tl.program_id(0)
+    b = tl.program_id(1)
+    start = i * Bq
 
-    for col in range(0, N_K, Bk):
-        k = tl.load(k_ptr, boundary_check=(0,), padding_option="zero")
-        v = tl.load(v_ptr, boundary_check=(0,), padding_option="zero")
-        scores = tl.dot(q, tl.trans(k), input_precision="ieee") * scale
-        cols = col + tl.arange(0, Bk)
-        # Zero padding alone would give extra keys nonzero softmax mass.
-        scores = tl.where(cols[None, :] < N_K, scores, -float("inf"))
+    # Step 2 — Load Q_i once, shape [Bq, D]. Zero-pad rows r >= N_Q.
+    # Q_i[a,d] = Q[b,r,d]. Offset = b·stride_qb + r·stride_qq + d·stride_qd.
+    Q_ptr = tl.make_block_ptr(
+        base=Q + b * stride_qb,
+        shape=(N_Q, D),
+        strides=(stride_qq, stride_qd),
+        offsets=(start, 0),
+        block_shape=(Bq, D),
+        order=(1, 0),
+    )
+
+    Q_i = tl.load(Q_ptr, boundary_check=(0,), padding_option="zero")
+
+    # Step 3 — Initialize FP32 running state before visiting any keys.
+    # m = −∞ [Bq], ℓ = 0 [Bq], A = 0 [Bq, D].
+    # A holds the unnormalized weighted sum. O is the final normalized output.
+    m = tl.full((Bq,), float("-inf"), tl.float32)
+    l = tl.zeros((Bq,), tl.float32)
+    A = tl.zeros((Bq, D), tl.float32)
+
+
+    # Step 4 — Loop over key tiles j = 0, …, ceil(N_K / Bk) − 1.
+    # Local column t corresponds to global key index c = j·Bk + t.
+    # Steps 5–10 belong INSIDE this loop.
+    for j in range(tl.cdiv(N_K, Bk)):
+        row_idx = j * Bk
+
+        # Step 5 — Load K_j and V_j, each [Bk, D]. Zero-pad the last tile.
+        # K_j[t,d] = K[b,c,d], V_j[t,d] = V[b,c,d] for c < N_K.
+        K_ptr = tl.make_block_ptr(
+            base=K + b * stride_kb,
+            shape=(N_K, D),
+            strides=(stride_kk, stride_kd),
+            offsets=(row_idx, 0),
+            block_shape=(Bk, D),
+            order=(1, 0),
+        )
+        V_ptr = tl.make_block_ptr(
+            base=V + b * stride_vb,
+            shape=(N_K, D),
+            strides=(stride_vk, stride_vd),
+            offsets=(row_idx, 0),
+            block_shape=(Bk, D),
+            order=(1, 0),
+        )
+        K_j = tl.load(K_ptr, boundary_check=(0,), padding_option="zero")
+        V_j = tl.load(V_ptr, boundary_check=(0,), padding_option="zero")
+
+        # Step 6 — Compute scaled scores [Bq, Bk] and mask before reducing.
+        # S = (Q_i K_jᵀ) · scale, where scale = 1/√D.
+        # S[a,t] = −∞ if c >= N_K or (IS_CAUSAL and c > r).
+        # A padded zero key alone gives score 0 and would affect the denominator.
+        S_ij = tl.dot(Q_i, tl.trans(K_j), input_precision="ieee") * scale
+        c = row_idx + tl.arange(0, Bk)
+        valid = c[None, :] < N_K
         if IS_CAUSAL:
-            scores = tl.where(rows[:, None] >= cols[None, :], scores, -float("inf"))
+            r = start + tl.arange(0, Bq)
+            valid = valid & (c[None, :] <= r[:, None])
+        S_ij = tl.where(valid, S_ij, float("-inf"))
 
-        # Express both accumulated sums relative to the new row maximum.
-        new_m = tl.maximum(m, tl.max(scores, axis=1))
-        alpha = tl.exp(m - new_m)
-        p = tl.exp(scores - new_m[:, None])
-        denom = alpha * denom + tl.sum(p, axis=1)
-        acc = alpha[:, None] * acc + tl.dot(p.to(v.dtype), v, input_precision="ieee")
-        m = new_m
-        k_ptr = tl.advance(k_ptr, (Bk, 0))
-        v_ptr = tl.advance(v_ptr, (Bk, 0))
+        # Step 7 — Update the maximum per row and rescale previous contributions.
+        # m_new[a] = max(m[a], max_t S[a,t])
+        # α[a] = exp(m[a] − m_new[a])                         [Bq]
+        m_new = tl.maximum(m, tl.max(S_ij, axis=1))
+        alpha = tl.exp(m - m_new)
 
-    o_ptr = tl.make_block_ptr(
-        Out + batch * stride_ob,
-        (N_Q, D),
-        (stride_oq, stride_od),
-        (start, 0),
-        (Bq, D),
-        (1, 0),
+        # Step 8 — Compute unnormalized weights using the new maximum.
+        # P̃[a,t] = exp(S[a,t] − m_new[a])                     [Bq, Bk]
+
+        P = tl.exp(S_ij - m_new[:, None])
+
+        # Step 9 — Update the softmax denominator in FP32.
+        # ℓ_new[a] = α[a] · ℓ[a] + Σ_t P̃[a,t]                 [Bq]
+
+        l = alpha * l + tl.sum(P, axis=1)
+
+        # Step 10 — Update the numerator, then carry m_new, ℓ_new, A_new forward.
+        # A_new[a,d] = α[a] · A[a,d] + Σ_t P̃[a,t] · V_j[t,d]  [Bq, D]
+        # Match V_j's dtype for the dot product input. Keep A in FP32.
+
+        A = alpha[:, None] * A + tl.dot(P.to(V_j.dtype), V_j, input_precision="ieee")
+        m = m_new
+
+    # Step 11 — AFTER the loop, normalize once and compute natural-log LSE.
+    # O_i[a,d] = A[a,d] / ℓ[a]                               [Bq, D]
+    # L_i[a] = m[a] + ln(ℓ[a]) = log Σ_c exp(S_full[a,c])     [Bq]
+
+    output = A / l[:, None]
+    lse = m + tl.log(l)
+
+    # Step 12 — Store only valid rows r < N_Q using each destination's strides.
+    # Out[b,r,d] = O_i[a,d] in Q's dtype. L[b,r] = L_i[a] in FP32.
+    out_ptr = tl.make_block_ptr(
+        base=Out + b * stride_ob,
+        shape=(N_Q, D),
+        strides=(stride_oq, stride_od),
+        offsets=(start, 0),
+        block_shape=(Bq, D),
+        order=(1, 0),
     )
-    tl.store(o_ptr, (acc / denom[:, None]).to(q.dtype), boundary_check=(0,))
-    tl.store(L + batch * stride_lb + rows * stride_lq, m + tl.log(denom), mask=rows < N_Q)
+    tl.store(out_ptr, output.to(Q_i.dtype), boundary_check=(0,))
+    rows = start + tl.arange(0, Bq)
+    tl.store(L + b * stride_lb + rows * stride_lq, lse, mask=rows < N_Q)
 
 
 class FlashAttentionTriton(torch.autograd.Function):
@@ -140,6 +189,12 @@ class FlashAttentionTriton(torch.autograd.Function):
         ctx.save_for_backward(q, k, v, o, lse)
         ctx.is_causal = is_causal
         return o
+
+    backward = staticmethod(flash_backward)
+
+
+class FlashAttentionTiled(FlashAttentionTriton):
+    """Optional §4.2.3 backward for long-context training."""
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -260,4 +315,4 @@ def _flash_backward(
 
 def causal_attention(q, k, v):
     """Fold heads into the batch axis after RoPE."""
-    return FlashAttentionTriton.apply(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), True).reshape_as(q)
+    return FlashAttentionTiled.apply(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), True).reshape_as(q)
